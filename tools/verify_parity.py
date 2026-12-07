@@ -71,7 +71,10 @@ def strict_fp32(p,image):
             rec=m(x)[0]
             probs=seg.float().softmax(1)[0].cpu().numpy()
             arrays=[seg.float().cpu().numpy()]+[v.float().cpu().numpy() for v in det]
-        result=finish(probs,{k:v.cpu().numpy() for k,v in rec.items()},image.shape,p.config['det']['input_size'],p.postprocessor)
+            rec={k:v.cpu().numpy() for k,v in rec.items()}
+            if getattr(p,'sd',None) is not None:  # 12-02 폴리곤 헤드도 FP32로(디텍터 hook 특징)
+                rec['sd']=p.sd(x,p._feat.pop('s0'),*p._feat.pop('p')).float().softmax(1)[0].cpu().numpy()
+        result=finish(probs,rec,image.shape,p.config['det']['input_size'],p.postprocessor)
         return result,arrays
     finally:
         torch.backends.cuda.matmul.allow_tf32=previous
@@ -91,6 +94,9 @@ def evaluate_parity(p,onnx,image,actual=None):
         differences={k:float(np.max(np.abs(x-y))) for k,x,y in zip(['seg_logits','det_logits','det_distances','det_priors'],arrays,ort_arrays)}
         finite=all(np.isfinite(v).all() for v in arrays+ort_arrays)
         passed=finite and comparison['boxes_class_count_equal'] and comparison['box_max_abs_px']<=box_limit and comparison['mask_agreement']>=mask_limit
+        if 'sd' in expected or 'sd' in exported:  # 12-02 폴리곤 마스크도 같은 일치 기준
+            comparison['sd_agreement']=float(np.mean(expected['sd']==exported['sd'])) if 'sd' in expected and 'sd' in exported else 0.
+            passed=passed and comparison['sd_agreement']>=mask_limit
         result[name]={**comparison,'raw_max_abs':differences,'raw_finite':bool(finite),'passed':bool(passed)}
     return result
 

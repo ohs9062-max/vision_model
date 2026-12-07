@@ -47,7 +47,7 @@ def digest(path,kind='md5'):
     with Path(path).open('rb') as stream: return hashlib.file_digest(stream,kind).hexdigest()
 
 # 새 버전을 복사·내보내기·검증하고 엄격 기준 통과 때 승인한다.
-def update(name,seg,det,postprocess_baseline=False,postprocess_config=None):
+def update(name,seg,det,postprocess_baseline=False,postprocess_config=None,sd=None,advice_from=None):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*',name): raise ValueError('Invalid model name')
     # 1) 입력 체크포인트·상수·검증 이미지 확인하기
     source_paths={k:Path(p).resolve(strict=True) for k,p in [('seg',seg),('det',det)]}
@@ -67,6 +67,16 @@ def update(name,seg,det,postprocess_baseline=False,postprocess_config=None):
     try:
         for kind,path in source_paths.items(): shutil.copy2(path,target/f'{kind}.pt')
         (target/'postprocess.yaml').write_text(yaml.safe_dump(constants,sort_keys=False))
+        # 12-02 SD_POLYGON: 폴리곤 헤드(sd.pt)는 이 버전 det.pt 위에서 학습된 것만(특징 공유), ADVICE는 조언 파일 복사
+        if ('SD_POLYGON' in constants)!=(sd is not None): raise ValueError('SD_POLYGON in postprocess and --sd must be given together')
+        if sd is not None:
+            sys.path.insert(0,str(PACKAGE/'tools')); from pack_sd import pack
+            pack(sd,target/'sd.pt'); import torch as _t
+            if _t.load(target/'sd.pt',map_location='cpu',weights_only=False)['det_md5']!=digest(target/'det.pt'): raise ValueError('sd head was trained on a different detector than det.pt')
+        if 'ADVICE' in constants:
+            if not advice_from: raise ValueError('ADVICE needs --advice-from <version with advice files>')
+            src=PACKAGE/'weights'/advice_from
+            for f in ('advice.json','advice.ts','advice.onnx'): shutil.copy2(src/f,target/f)
         (target/'verification_frames.json').write_text(json.dumps(frames,indent=2))
         # 3) 모델 설정과 출처 보존하기
         import torch
@@ -80,6 +90,8 @@ def update(name,seg,det,postprocess_baseline=False,postprocess_config=None):
         post_source=Path(postprocess_config) if postprocess_config else (baseline/'postprocess.yaml' if postprocess_baseline else FINAL_PACK)
         lines=[f'adopted_date: {datetime.date.today().isoformat()}',f'postprocess_source: {post_source}',f'postprocess_source_md5: {digest(post_source)}']
         for kind,path in source_paths.items(): lines.extend([f'{kind}_source: {path}',f'{kind}_md5: {digest(target/f"{kind}.pt")}'])
+        if sd is not None: lines.extend([f'sd_source: {Path(sd).resolve()}',f'sd_md5: {digest(target/"sd.pt")}'])
+        if advice_from: lines.append(f'advice_from: {advice_from}')
         (target/'SOURCE.txt').write_text('\n'.join(lines)+'\n')
         # 4) 내보내기 후 엄격 FP32 승인 검사하기
         subprocess.run([sys.executable,str(PACKAGE/'tools/export_onnx.py'),'--package',str(PACKAGE),'--version',version],check=True)
@@ -119,9 +131,9 @@ def rollback(version):
 # 명령행 인자를 해석하고 버전 관리 작업을 실행한다.
 def main():
     parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='command',required=True)
-    p=sub.add_parser('update'); p.add_argument('name'); p.add_argument('seg'); p.add_argument('det'); p.add_argument('--postprocess-baseline',action='store_true'); p.add_argument('--postprocess-config')
+    p=sub.add_parser('update'); p.add_argument('name'); p.add_argument('seg'); p.add_argument('det'); p.add_argument('--postprocess-baseline',action='store_true'); p.add_argument('--postprocess-config'); p.add_argument('--sd'); p.add_argument('--advice-from')
     p=sub.add_parser('rollback'); p.add_argument('version'); a=parser.parse_args()
-    if a.command=='update': update(a.name,a.seg,a.det,a.postprocess_baseline,a.postprocess_config)
+    if a.command=='update': update(a.name,a.seg,a.det,a.postprocess_baseline,a.postprocess_config,a.sd,a.advice_from)
     else: rollback(a.version)
 
 if __name__=='__main__': main()

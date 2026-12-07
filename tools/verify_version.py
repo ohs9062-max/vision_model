@@ -43,6 +43,7 @@ def main():
         actual=current(image); expected=baseline(image); exported=onnx(image)
         parity=evaluate_parity(current,onnx,image,actual)
         record={'frame':Path(path).stem,'baseline_torch':compare(expected,actual),'onnx_torch':parity['a'],**parity}
+
         if identical:
             record['baseline_exact']=(expected['boxes']==actual['boxes'] and np.array_equal(expected['mask'],actual['mask']))
             if not record['baseline_exact']: raise RuntimeError('Identical checkpoint copy changed output')
@@ -58,8 +59,10 @@ def main():
         print('smoke passed: models load, numeric outputs produced, identical copies match',flush=True); return
     # 3) 엄격 기준 판정과 검증 파일 해시 저장하기
     summaries=summarize_parity(rows); passed=summaries['b']['passed']
-    artifacts={name:sha(target/name) for name in ('seg.pt','det.pt','seg.onnx','det.onnx','postprocess.yaml','model_config.yaml','verification_frames.json')}
-    report={**summaries,'approval_basis':'b','frames':20,'criteria':summaries['b']['criteria'],'onnx_target_pass':passed,'torch_reference_pass':previous.get('torch_reference_pass') if identical else None,'torch_reference_note':'Original pack reference PASS inherited only for byte-identical checkpoints, model config and postprocess; baseline outputs checked exactly' if identical else 'New checkpoints: architecture/state validated by strict load; original external training pipeline not executed','baseline_version':a.baseline,'identical_bundle':identical,'baseline_exact_pass':all(r.get('baseline_exact',False) for r in rows) if identical else None,'onnx_min_mask':min(r['onnx_torch']['mask_agreement'] for r in rows),'artifact_sha256':artifacts,'checkpoint_sha256':{k:artifacts[k+'.pt'] for k in ('seg','det')},'rows':rows}
+    names=('seg.pt','det.pt','seg.onnx','det.onnx','postprocess.yaml','model_config.yaml','verification_frames.json')+tuple(n for n in ('sd.pt','sd.onnx','advice.json','advice.ts','advice.onnx') if (target/n).exists())
+    artifacts={name:sha(target/name) for name in names}
+    sd_rows=[r['b']['sd_agreement'] for r in rows if 'sd_agreement' in r['b']]
+    report={**summaries,'approval_basis':'b','frames':20,'criteria':summaries['b']['criteria'],'onnx_target_pass':passed,'torch_reference_pass':previous.get('torch_reference_pass') if identical else None,'torch_reference_note':'Original pack reference PASS inherited only for byte-identical checkpoints, model config and postprocess; baseline outputs checked exactly' if identical else 'New checkpoints: architecture/state validated by strict load; original external training pipeline not executed','baseline_version':a.baseline,'identical_bundle':identical,'baseline_exact_pass':all(r.get('baseline_exact',False) for r in rows) if identical else None,'onnx_min_mask':min(r['onnx_torch']['mask_agreement'] for r in rows),'sd_min_agreement':min(sd_rows) if sd_rows else None,'artifact_sha256':artifacts,'checkpoint_sha256':{k:artifacts[k+'.pt'] for k in ('seg','det')},'rows':rows}
     (target/'verify.json').write_text(json.dumps(report,indent=2))
     print(json.dumps({k:v for k,v in report.items() if k not in ('rows','artifact_sha256')},indent=2),flush=True)
     if not passed: raise RuntimeError('Strict FP32 ONNX parity (b) failed: class/count equality, box <=1px, mask >=99.9% required')

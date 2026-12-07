@@ -1,0 +1,10 @@
+adopted_date: 2026-12-02
+postprocess_source: /home/hs/rang/robot_vision3_autolabel/outputs/runs/vm_full_20261202/postprocess.yaml
+postprocess_source_md5: ce3565b7e5de2d0623155e1a00c745ee
+seg_source: /home/hs/rang/robot_vision3_autolabel/outputs/checkpoints/student_20261202_plL/seg.pt
+seg_md5: d512b677b20885a82800b156960f82ed
+det_source: /home/hs/rang/robot_vision3_autolabel/outputs/checkpoints/student_20261202_plL/det.pt
+det_md5: 539ecc818d6e21cc8961929e535c1bef
+sd_source: /home/hs/rang/robot_vision3_autolabel/outputs/checkpoints/sdmask_20261127_ok50/head.pt
+sd_md5: 85cb74cec3c9b4bdb25dee11b2e1e493
+advice_from: 20261118_s50vit

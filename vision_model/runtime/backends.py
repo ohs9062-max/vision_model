@@ -32,17 +32,20 @@ class Engine:
         return values[1:]
 
     # 정적 배치 엔진에 주소를 연결하고 비동기 추론 후 출력을 복사한다.
+    # 12-02: images가 dict이면 여러 입력(이름→NumPy 또는 CUDA torch 텐서). CUDA 텐서는 복사 없이 주소만 연결(폴리곤 헤드가 디텍터 특징을 받음).
     def __call__(self, images, output_names, device_outputs=False):
         c, e, cuda = self.context, self.engine, self.cuda
+        feeds = images if isinstance(images, dict) else {"images": images}
         inputs = [
             n for n in self.names if e.get_tensor_mode(n) == self.trt.TensorIOMode.INPUT
         ]
-        if inputs != ["images"]:
-            raise ValueError("engine requires single images input")
-        if not c.set_input_shape("images", images.shape):
-            raise ValueError("TensorRT input shape rejected")
+        if sorted(inputs) != sorted(feeds):
+            raise ValueError("engine inputs " + str(inputs) + " != given " + str(sorted(feeds)))
+        for n in inputs:
+            if not c.set_input_shape(n, tuple(feeds[n].shape)):
+                raise ValueError("TensorRT input shape rejected: " + n)
         hosts, outputs = {}, {}
-        if device_outputs:
+        if device_outputs or any(not isinstance(v, np.ndarray) for v in feeds.values()):
             import torch
         for name in self.names:
             shape = tuple(c.get_tensor_shape(name))
@@ -51,9 +54,18 @@ class Engine:
             dtype = np.dtype(self.trt.nptype(e.get_tensor_dtype(name)))
             if e.get_tensor_location(name) != self.trt.TensorLocation.DEVICE:
                 raise ValueError("only device tensors supported")
+            if name in feeds and not isinstance(feeds[name], np.ndarray):
+                t = feeds[name]
+                dtype_torch = torch.from_numpy(np.empty((), dtype=dtype)).dtype
+                if t.device.type != "cuda" or tuple(t.shape) != shape:
+                    raise ValueError("device input must be a CUDA tensor of engine shape: " + name)
+                t = t.to(dtype_torch).contiguous(); feeds[name] = t
+                if not c.set_tensor_address(name, int(t.data_ptr())):
+                    raise RuntimeError("set_tensor_address failed: " + name)
+                continue
             hosts[name] = (
-                np.ascontiguousarray(images, dtype=dtype)
-                if name == "images"
+                np.ascontiguousarray(feeds[name], dtype=dtype)
+                if name in feeds
                 else np.empty(shape, dtype)
             )
             a = hosts[name]
@@ -65,22 +77,26 @@ class Engine:
             ptr, size = self.buffers[name]
             if size != a.nbytes:
                 raise ValueError("static engine shape changed")
-            if name != "images" and device_outputs:
+            if name not in feeds and device_outputs:
                 dtype_torch = torch.from_numpy(np.empty((), dtype=dtype)).dtype
                 outputs[name] = torch.empty(shape, device="cuda", dtype=dtype_torch)
                 ptr = outputs[name].data_ptr()
             if not c.set_tensor_address(name, int(ptr)):
                 raise RuntimeError("set_tensor_address failed: " + name)
-        ptr = self.buffers["images"][0]
-        self.check(
-            cuda.cudaMemcpyAsync(
-                ptr,
-                hosts["images"].ctypes.data,
-                hosts["images"].nbytes,
-                cuda.cudaMemcpyKind.cudaMemcpyHostToDevice,
-                self.stream,
+        if any(not isinstance(v, np.ndarray) for v in feeds.values()):
+            torch.cuda.synchronize()  # 다른 스트림에서 만든 입력 텐서가 준비됐는지
+        for name in feeds:
+            if name not in hosts:
+                continue
+            self.check(
+                cuda.cudaMemcpyAsync(
+                    self.buffers[name][0],
+                    hosts[name].ctypes.data,
+                    hosts[name].nbytes,
+                    cuda.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                    self.stream,
+                )
             )
-        )
         if not c.execute_async_v3(stream_handle=int(self.stream)):
             raise RuntimeError("execute_async_v3 failed")
         if not device_outputs:
@@ -175,7 +191,7 @@ class TensorRTPredictor:
         self.decode_threshold = 0.10
         self.engines = {}
         try:
-            for k in ("seg", "det"):
+            for k in ("seg", "det") + (("sd",) if "SD_POLYGON" in post and (self.version_dir / "sd.fp16.engine").exists() else ()):  # 12-02 폴리곤 헤드 엔진
                 self.engines[k] = Engine(
                     self.version_dir / f"{k}.fp16.engine", trt, cuda
                 )
@@ -188,16 +204,21 @@ class TensorRTPredictor:
         logits = self.engines["seg"](
             preprocess(image, self.config["seg"]["input_size"]), ["logits"]
         )[0].astype(np.float32)
+        x = preprocess(image, self.config["det"]["input_size"])
+        sd = "sd" in self.engines
         det = self.engines["det"](
-            preprocess(image, self.config["det"]["input_size"]),
-            ["logits", "distances", "priors"],
+            x, ["logits", "distances", "priors"] + (["s0", "p3", "p4", "p5"] if sd else []),
         )
-        if not np.isfinite(logits).all() or any(not np.isfinite(a).all() for a in det):
+        if not np.isfinite(logits).all() or any(not np.isfinite(a).all() for a in det[:3]):
             raise FloatingPointError("nonfinite TensorRT output")
         e = np.exp(logits - logits.max(1, keepdims=True))
-        return (e / e.sum(1, keepdims=True))[0], decode_detector(
-            *det, self.config["det"]["input_size"], self.decode_threshold
+        rec = decode_detector(
+            *det[:3], self.config["det"]["input_size"], self.decode_threshold
         )
+        if sd:
+            z = self.engines["sd"](dict(images=x, s0=det[3], p3=det[4], p4=det[5], p5=det[6]), ["logits"])[0][0].astype(np.float32)
+            z = np.exp(z - z.max(0, keepdims=True)); rec["sd"] = z / z.sum(0, keepdims=True)
+        return (e / e.sum(1, keepdims=True))[0], rec
 
     def raw_gpu(self, image):
         import torch
@@ -205,19 +226,24 @@ class TensorRTPredictor:
         logits = self.engines["seg"](
             preprocess(image, self.config["seg"]["input_size"]), ["logits"], True
         )[0].float()
+        x = preprocess(image, self.config["det"]["input_size"])
+        sd = "sd" in self.engines
         det = self.engines["det"](
-            preprocess(image, self.config["det"]["input_size"]),
-            ["logits", "distances", "priors"],
+            x,
+            ["logits", "distances", "priors"] + (["s0", "p3", "p4", "p5"] if sd else []),
             True,
         )
         if not bool(torch.isfinite(logits).all()) or any(
-            not bool(torch.isfinite(a).all()) for a in det
+            not bool(torch.isfinite(a).all()) for a in det[:3]
         ):
             raise FloatingPointError("nonfinite TensorRT output")
         probs = torch.softmax(logits, dim=1)[0]
         record = decode_detector_gpu(
-            *det, self.config["det"]["input_size"], self.decode_threshold
+            *det[:3], self.config["det"]["input_size"], self.decode_threshold
         )
+        if sd:  # 12-02 폴리곤 헤드: 디텍터 특징을 GPU에 둔 채 넘김(복사 없음)
+            z = self.engines["sd"](dict(images=x, s0=det[3], p3=det[4], p4=det[5], p5=det[6]), ["logits"], True)[0]
+            record["sd"] = torch.softmax(z.float(), dim=1)[0].cpu().numpy()
         return probs, record
 
     def finish_gpu(self, probs, record, image_shape):
@@ -238,7 +264,9 @@ class TensorRTPredictor:
         dets = post.drop_box_on_drivable(dets, mask)
         mask = post.apply_box_bias(base_cpu, dets, base_mask=mask)
         mask = post.clean_enclosed(mask)
-        return {"boxes": dets, "mask": mask}
+        from ..preprocess import finish_sd
+
+        return finish_sd(mask, dets, record.pop("sd", None), (w, h), (w, h), post)
 
     # 공통 predictor 형식으로 기존 후처리 결과를 반환한다.
     def __call__(self, image):
@@ -290,10 +318,18 @@ class Backend:
             self.predictor.models["det"].conf_threshold = threshold
         else:
             self.predictor.decode_threshold = threshold
+        # 12-02 SD_POLYGON ema: 연속 프레임 폴리곤 확률 평균(robot3 video.sh 안정화와 같음). backend 설정 sd_ema: false면 끔
+        sd_cfg = self.predictor.postprocessor.config.get("SD_POLYGON") or {}
+        self.sd_ema = float(sd_cfg["ema"]) if sd_cfg.get("ema") and config.get("sd_ema", True) else None
+        self.sd_state = None
         # 11-18 ADVICE: 버전 postprocess.yaml에 ADVICE가 있으면 ViT-S 조언(L2)을 검출 결과에 적용
         self.advisor = None
         advice = self.predictor.postprocessor.config.get("ADVICE")
-        if advice and config.get("advice", True):
+        if advice and config.get("advice", True) and not (self.predictor.version_dir / "advice.json").exists():
+            import warnings
+
+            warnings.warn("ADVICE configured but advice.json missing: advice off")  # robot3 임시 패키지(조언은 robot3 VIT_ADVICE가 따로)
+        elif advice and config.get("advice", True):
             from ..advice import Advisor
 
             self.advisor = Advisor(self.predictor.version_dir, advice, kind)
@@ -304,6 +340,12 @@ class Backend:
         t = time.perf_counter()
         is_trt = isinstance(p, TensorRTPredictor)
         probs, record = p.raw_gpu(image) if is_trt else p.raw(image)
+        if self.sd_ema is not None and "sd" in record:
+            if self.sd_state is None or self.sd_state.shape != record["sd"].shape:
+                self.sd_state = record["sd"]
+            else:
+                self.sd_state = self.sd_ema * record["sd"] + (1 - self.sd_ema) * self.sd_state
+            record["sd"] = self.sd_state
         raw_ms = (time.perf_counter() - t) * 1000
         t = time.perf_counter()
         result = (
@@ -323,6 +365,10 @@ class Backend:
             result["boxes"] = self.advisor.apply(image, result["boxes"])
             stages["advice"] = (time.perf_counter() - t) * 1000
         return result, stages
+
+    # 시간축 상태(폴리곤 ema)를 비운다(입력 끊김·재시작 때).
+    def reset(self):
+        self.sd_state = None
 
     # 백엔드가 소유한 명시적 자원을 해제한다.
     def close(self):

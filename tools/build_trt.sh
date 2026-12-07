@@ -16,6 +16,10 @@ PY
 for model in seg det; do
   "$TRTEXEC" --onnx="$FOLDER/$model.onnx" --saveEngine="$FOLDER/$model.fp16.engine" --fp16
 done
+# 12-02 SD_POLYGON: 폴리곤 헤드 엔진(입력 = 디텍터 입력 + 디텍터 특징 s0·p3·p4·p5, 정적 크기)
+if [ -f "$FOLDER/sd.onnx" ]; then
+  "$TRTEXEC" --onnx="$FOLDER/sd.onnx" --saveEngine="$FOLDER/sd.fp16.engine" --fp16
+fi
 # 11-18 ADVICE: ViT-S 조언 엔진(정적 배치 = advice.json batch)
 if [ -f "$FOLDER/advice.onnx" ]; then
   B="$($PYTHON -c 'import json,sys;print(json.load(open(sys.argv[1]))["batch"])' "$FOLDER/advice.json")"

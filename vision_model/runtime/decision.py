@@ -67,6 +67,15 @@ class Decision:
                 if candidate != 'STOP':
                     candidate = 'SLOW'
                 reasons.append(name + '_roi')
+        # 12-02 SD_POLYGON: step·ditch는 박스 대신 폴리곤 — ROI 안에 폴리곤 픽셀이 있으면 박스와 같은 규칙(slow_classes면 SLOW)
+        sd = result.get('sd')
+        if sd is not None:
+            for v in (1, 2):
+                name = self.c['box_classes'][v - 1]
+                if name in self.c['slow_classes'] and np.count_nonzero((sd == v) & (roi != 0)):
+                    if candidate != 'STOP':
+                        candidate = 'SLOW'
+                    reasons.append(name + '_roi')
         return dict(candidate=candidate, candidate_reasons=reasons, roi_ratios=ratios)
 
     # 공간 정책 결과에 기존 히스테리시스와 정책 보호를 적용한다.

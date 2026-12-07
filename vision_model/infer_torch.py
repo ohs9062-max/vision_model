@@ -35,6 +35,25 @@ class TorchPredictor:
             )
             model.load_state_dict(c["model_state"], strict=True)
             self.models[kind] = model.to(self.device).eval()
+        # 12-02 SD_POLYGON: 폴리곤 헤드(sd.pt)가 배포 디텍터의 stage0·넥 특징을 그대로 받아 쓴다(디텍터 1회).
+        self.sd = None
+        # 버전 폴더가 아닌 임시 패키지(robot3 스크립트가 seg·det·postprocess만 복사)에 sd.pt가 없으면 경고 후 폴리곤 없이(박스 그대로) 동작.
+        # 정식 버전은 rollback(활성화)이 sd.pt 해시를 검사하므로 빠질 수 없다.
+        if "SD_POLYGON" in post_config and not (self.version_dir / "sd.pt").exists():
+            import warnings
+
+            warnings.warn("SD_POLYGON configured but sd.pt missing: polygon head off, step/ditch boxes kept")
+        elif "SD_POLYGON" in post_config:
+            from .models.sd_head import load_sd
+            import hashlib
+
+            self.sd, meta = load_sd(self.version_dir / "sd.pt", self.device)
+            if hashlib.md5((self.version_dir / "det.pt").read_bytes()).hexdigest() != meta["det_md5"]:
+                raise ValueError("sd.pt was trained on a different detector (det_md5 mismatch)")
+            self._feat = {}
+            det = self.models["det"]
+            det.backbone.stages[0].register_forward_hook(lambda m, a, o: self._feat.__setitem__("s0", o))
+            det.neck.register_forward_hook(lambda m, a, o: self._feat.__setitem__("p", o))
 
     # 원본과 같은 연산 순서로 PyTorch 입력 텐서를 만든다.
     def tensor(self, image, kind):
@@ -51,9 +70,7 @@ class TorchPredictor:
             .to(self.device)
         )
 
-    # 11-18 PC 끊김: CUDA에서는 원본 uint8을 한 번만 올려 RGB·크기 조정·/255를 GPU에서 한다.
-    # cv2 INTER_LINEAR(축소 시 antialias 없음) 대신 bilinear(align_corners=False) 후 uint8처럼 반올림 — 값 차이 ±1/255 이내.
-    # 끄려면 VISION_GPU_PREPROCESS=0 (CPU 경로는 기존 tensor() 그대로).
+  
     def gpu_tensors(self, image):
         import torch.nn.functional as F
 
@@ -89,7 +106,12 @@ class TorchPredictor:
         probs = logits.float().softmax(1)[0].cpu().numpy()
         with torch.autocast(self.device.type, enabled=self.device.type == "cuda"):
             record = self.models["det"](xs["det"])[0]
-        return probs, {k: v.cpu().numpy() for k, v in record.items()}
+        rec = {k: v.cpu().numpy() for k, v in record.items()}
+        if self.sd is not None:
+            with torch.autocast(self.device.type, enabled=self.device.type == "cuda"):
+                sd = self.sd(xs["det"], self._feat.pop("s0"), *self._feat.pop("p"))
+            rec["sd"] = sd.float().softmax(1)[0].cpu().numpy()
+        return probs, rec
 
     # 추론 출력에 버전별 후처리를 적용해 박스와 마스크를 반환한다.
     def __call__(self, image):

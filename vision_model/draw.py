@@ -44,6 +44,11 @@ def draw(image, result, *, legend=True):
             2,
             cv2.LINE_AA,
         )
+    # 2-1) 12-02 SD_POLYGON: step·ditch 폴리곤 테두리 6px + 점수
+    if "sd" in result:
+        from .sd import draw_sd
+
+        draw_sd(panel, result["sd"], result.get("sd_labels", []))
     # 3) 범례를 배치하고 원본과 연결하기
     if legend:
         names = [
